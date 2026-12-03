@@ -1,4 +1,4 @@
-name: Release
+﻿name: Release
 
 on:
   push:
@@ -29,8 +29,7 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      # .cargo/config.toml 把 target-dir 指到 C:/chatlingo-target（本机中文路径规避），
-      # CI 上用 env 覆盖回工作区内的 ASCII 路径
+      # .cargo/config.toml 鎶?target-dir 鎸囧埌 C:/chatlingo-target锛堟湰鏈轰腑鏂囪矾寰勮閬匡級锛?      # CI 涓婄敤 env 瑕嗙洊鍥炲伐浣滃尯鍐呯殑 ASCII 璺緞
       - name: Build (signed)
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}\target
@@ -46,7 +45,7 @@ jobs:
           $tag = $env:TAG
           $version = $tag.TrimStart('v')
           $setupName = "ChatLingo_${version}_x64-setup.exe"
-          $setup = "target/bundle/nsis/$setupName"
+          $setup = "target/release/bundle/nsis/$setupName"
           $sig = (Get-Content "$setup.sig" -Raw).Trim()
           $manifest = [ordered]@{
             version  = $version
@@ -68,8 +67,8 @@ jobs:
           name: ChatLingo ${{ github.ref_name }}
           body_path: release-notes.md
           files: |
-            target/bundle/nsis/ChatLingo_*_x64-setup.exe
-            target/bundle/nsis/ChatLingo_*_x64-setup.exe.sig
+            target/release/bundle/nsis/ChatLingo_*_x64-setup.exe
+            target/release/bundle/nsis/ChatLingo_*_x64-setup.exe.sig
             target/release/chatlingo.exe
             latest.json
         env:
