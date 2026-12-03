@@ -1,0 +1,76 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install dependencies
+        run: npm ci
+
+      # .cargo/config.toml 把 target-dir 指到 C:/chatlingo-target（本机中文路径规避），
+      # CI 上用 env 覆盖回工作区内的 ASCII 路径
+      - name: Build (signed)
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}\target
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npm run tauri build
+
+      - name: Generate latest.json (updater manifest)
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $tag = $env:TAG
+          $version = $tag.TrimStart('v')
+          $setupName = "ChatLingo_${version}_x64-setup.exe"
+          $setup = "target/bundle/nsis/$setupName"
+          $sig = (Get-Content "$setup.sig" -Raw).Trim()
+          $manifest = [ordered]@{
+            version  = $version
+            notes    = (Get-Content "release-notes.md" -Raw).Trim()
+            pub_date = (Get-Date -AsUTC -Format "yyyy-MM-dd'T'HH:mm:ss'Z'")
+            platforms = [ordered]@{
+              "windows-x86_64" = [ordered]@{
+                signature = $sig
+                url = "https://github.com/rem-sy/chatlingo/releases/download/$tag/$setupName"
+              }
+            }
+          }
+          $manifest | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 latest.json
+          Get-Content latest.json
+
+      - name: Upload release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ChatLingo ${{ github.ref_name }}
+          body_path: release-notes.md
+          files: |
+            target/bundle/nsis/ChatLingo_*_x64-setup.exe
+            target/bundle/nsis/ChatLingo_*_x64-setup.exe.sig
+            target/release/chatlingo.exe
+            latest.json
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
