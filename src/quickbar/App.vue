@@ -13,7 +13,7 @@
         ref="inputEl"
         v-model="source"
         aria-label="原文"
-        placeholder="输入或粘贴要翻译的文字"
+        placeholder="输入或粘贴要翻译的文字（[[内容]] 保持不翻译）"
       ></textarea>
     </div>
     <div

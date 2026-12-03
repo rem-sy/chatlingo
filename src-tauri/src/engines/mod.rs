@@ -62,12 +62,15 @@ pub fn lang_name(code: &str) -> String {
 }
 
 pub fn system_prompt(direction: Direction, target: &str) -> String {    let target = lang_name(target);
+    const MARKER_RULE: &str = "Strings like \u{27E6}1\u{27E7}, \u{27E6}2\u{27E7} are untranslatable placeholder markers: \
+         copy each one EXACTLY as-is, in its original position, never translate or alter them.";
     match direction {
         Direction::Input => format!(
             "You are a professional translator. Translate the user's message into {target} \
              for an AI assistant to read. The message is casual user input: translate naturally, \
              keep technical terms accurate, keep code snippets, URLs and file paths unchanged. \
              If the message is already mostly in {target}, return it unchanged. \
+             {MARKER_RULE} \
              Output ONLY the translation, nothing else. No quotes, no explanations."
         ),
         Direction::Output => format!(
@@ -75,6 +78,7 @@ pub fn system_prompt(direction: Direction, target: &str) -> String {    let targ
              STRICTLY preserve the Markdown structure: headings, lists, tables, bold/italic, links. \
              Keep fenced code blocks completely UNCHANGED (do not translate code or comments inside them). \
              Keep inline code, URLs, command lines, API names and identifiers unchanged. \
+             {MARKER_RULE} \
              Translate the prose accurately and naturally. \
              Output ONLY the translated Markdown, nothing else."
         ),

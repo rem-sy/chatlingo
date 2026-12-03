@@ -145,6 +145,13 @@
                 <span class="hint">将译文粘贴回原输入框。</span>
               </div>
             </div>
+            <div class="form-row">
+              <label for="auto-copy">译文自动复制</label>
+              <div class="field-controls">
+                <input id="auto-copy" v-model="cfg.quickbar.autoCopy" class="switch" type="checkbox" role="switch" />
+                <span class="hint">翻译完成后自动把译文写入剪贴板（关闭后不会覆盖你复制的内容）。</span>
+              </div>
+            </div>
           </section>
         </div>
 

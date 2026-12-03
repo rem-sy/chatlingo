@@ -1,6 +1,7 @@
 pub mod config;
 pub mod detect;
 pub mod engines;
+pub mod markers;
 pub mod store;
 
 use config::AppConfig;
@@ -413,6 +414,7 @@ async fn run_single_stream(
     cfg: &AppConfig,
     request_id: Option<u64>,
     glossary: Vec<(String, String)>,
+    marks: Vec<String>,
     deepl_glossary_id: Option<String>,
     source_lang: Option<String>,
 ) -> Result<String, String> {
@@ -420,24 +422,30 @@ async fn run_single_stream(
     let mut stream = make_stream(
         kind, cfg, text, target, direction, glossary.clone(), deepl_glossary_id, source_lang,
     );
+    let mut restorer = markers::Restorer::new(marks);
     use futures_util::StreamExt;
     let mut full = String::new();
     while let Some(item) = stream.next().await {
         match item {
             Ok(chunk) => {
-                full.push_str(&chunk);
+                let out = restorer.feed(&chunk);
+                full.push_str(&out);
+                if out.is_empty() {
+                    continue;
+                }
                 if let Some(id) = request_id {
                     let _ = win.emit(
                         "quickbar-chunk",
-                        serde_json::json!({ "id": id, "text": chunk }),
+                        serde_json::json!({ "id": id, "text": out }),
                     );
                 } else {
-                    let _ = win.emit("panel-chunk", serde_json::json!({ "text": chunk }));
+                    let _ = win.emit("panel-chunk", serde_json::json!({ "text": out }));
                 }
             }
             Err(e) => return Err(e),
         }
     }
+    full.push_str(&restorer.finish());
     if full.trim().is_empty() {
         return Err("引擎返回了空结果".into());
     }
@@ -526,6 +534,12 @@ async fn run_translation(
         return Err(format!("启用的引擎（{}）均不支持目标语言 {target}", names.join("、")));
     }
 
+    // ---- [[标记]] 保护：标记内内容不翻译（先掩码发给引擎，译文流里实时还原） ----
+    let (masked, marks) = markers::mask(&text);
+    if !marks.is_empty() {
+        eprintln!("[chatlingo] markers: {} protected segment(s)", marks.len());
+    }
+
     // ---- 术语匹配（总开关/最大条数走配置；缓存 key 纳入术语签名 → 增删即生效） ----
     let glossary_terms: Vec<(String, String)> = if cfg.glossary.enabled {
         let t = state(app).history.glossary_match(app, &text, cfg.glossary.max_terms);
@@ -540,7 +554,7 @@ async fn run_translation(
     let glossary_sig = default_hash(&glossary_sig);
 
     // ---- 译文缓存（key 纳入 apiFormat：换格式不得命中旧缓存，陷阱 15 同款） ----
-    let cache_key = translation_cache_key(&text, &target, direction, glossary_sig, cfg.engine.api_format.as_str());
+    let cache_key = translation_cache_key(&masked, &target, direction, glossary_sig, cfg.engine.api_format.as_str());
     if let Some(cached) = state(app).cache.lock().unwrap().get(cache_key).cloned() {
         eprintln!("[chatlingo] cache hit ({} chars)", cached.chars().count());
         replay_translation(app, window, request_id, &text, &target, &cached);
@@ -597,8 +611,8 @@ async fn run_translation(
             show_panel_bottom_right(app);
         }
         let r = run_single_stream(
-            app, window, kind, text.clone(), target.clone(), direction, &cfg, request_id,
-            glossary_terms.clone(),
+            app, window, kind, masked.clone(), target.clone(), direction, &cfg, request_id,
+            glossary_terms.clone(), marks.clone(),
             if kind == EngineKind::Deepl { deepl_gid.clone() } else { None },
             Some(deepl_src.to_string()),
         )
@@ -648,7 +662,8 @@ async fn run_translation(
         let mut tasks = Vec::new();
         for kind in engines_on {
             let cfg2 = cfg.clone();
-            let text2 = text.clone();
+            let text2 = masked.clone();
+            let marks2 = marks.clone();
             let target2 = target.clone();
             let win2 = win.clone();
             let glossary2 = glossary_terms.clone();
@@ -656,29 +671,34 @@ async fn run_translation(
             let src2 = Some(deepl_src.to_string());
             tasks.push(tauri::async_runtime::spawn(async move {
                 let mut stream = make_stream(kind, &cfg2, text2, target2, direction, glossary2.clone(), gid2, src2);
+                let mut restorer = markers::Restorer::new(marks2);
                 use futures_util::StreamExt;
                 let mut full = String::new();
                 while let Some(item) = stream.next().await {
                     match item {
                         Ok(chunk) => {
-                            full.push_str(&chunk);
-                            if let Some(w) = &win2 {
-                                if let Some(id) = request_id {
-                                    let _ = w.emit(
-                                        "quickbar-chunk",
-                                        serde_json::json!({ "id": id, "engine": kind.id(), "text": chunk }),
-                                    );
-                                } else {
-                                    let _ = w.emit(
-                                        "panel-chunk",
-                                        serde_json::json!({ "engine": kind.id(), "text": chunk }),
-                                    );
+                            let out = restorer.feed(&chunk);
+                            full.push_str(&out);
+                            if !out.is_empty() {
+                                if let Some(w) = &win2 {
+                                    if let Some(id) = request_id {
+                                        let _ = w.emit(
+                                            "quickbar-chunk",
+                                            serde_json::json!({ "id": id, "engine": kind.id(), "text": out }),
+                                        );
+                                    } else {
+                                        let _ = w.emit(
+                                            "panel-chunk",
+                                            serde_json::json!({ "engine": kind.id(), "text": out }),
+                                        );
+                                    }
                                 }
                             }
                         }
                         Err(e) => return (kind, Err(e)),
                     }
                 }
+                full.push_str(&restorer.finish());
                 (kind, if full.trim().is_empty() { Err("空结果".into()) } else { Ok(full) })
             }));
         }
