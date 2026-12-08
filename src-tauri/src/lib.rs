@@ -105,9 +105,50 @@ fn translation_cache_key(
     default_hash(&format!("{text}|{target}|{direction:?}|{glossary_sig}|{api_format}"))
 }
 
+// The engine can share a masked representation across different protected terms.
+// The cache and in-flight set must distinguish those requests because results
+// are stored after the original terms have been restored.
+fn prepare_translation_request(
+    text: &str,
+    target: &str,
+    direction: Direction,
+    glossary_sig: u64,
+    api_format: &str,
+) -> (String, Vec<String>, u64) {
+    let (masked, marks) = markers::mask(text);
+    let key = translation_cache_key(text, target, direction, glossary_sig, api_format);
+    (masked, marks, key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protected_terms_keep_distinct_cache_and_in_flight_keys() {
+        let prepare = |text| {
+            prepare_translation_request(text, "en", Direction::Output, 0, "openai-completions")
+        };
+        let (masked_rag, rag_marks, rag_key) = prepare("请解释[[RAG]]。");
+        let (masked_mcp, mcp_marks, mcp_key) = prepare("请解释[[MCP]]。");
+
+        // Both engines see the same placeholder, but restored results differ.
+        assert_eq!(masked_rag, masked_mcp);
+        let mut cache = std::collections::HashMap::new();
+        let mut in_flight = std::collections::HashSet::new();
+        for (key, marks) in [(rag_key, rag_marks), (mcp_key, mcp_marks)] {
+            assert!(in_flight.insert(key));
+            let mut restorer = markers::Restorer::new(marks);
+            let mut translated = restorer.feed("Please explain ⟦1⟧.");
+            translated.push_str(&restorer.finish());
+            cache.insert(key, translated);
+        }
+
+        let (_, _, repeated_rag_key) = prepare("请解释[[RAG]]。");
+        assert!(!in_flight.insert(repeated_rag_key));
+        assert_eq!(cache[&repeated_rag_key], "Please explain RAG.");
+        assert_eq!(cache[&mcp_key], "Please explain MCP.");
+    }
 
     #[test]
     fn cache_key_isolates_api_format() {
@@ -534,12 +575,6 @@ async fn run_translation(
         return Err(format!("启用的引擎（{}）均不支持目标语言 {target}", names.join("、")));
     }
 
-    // ---- [[标记]] 保护：标记内内容不翻译（先掩码发给引擎，译文流里实时还原） ----
-    let (masked, marks) = markers::mask(&text);
-    if !marks.is_empty() {
-        eprintln!("[chatlingo] markers: {} protected segment(s)", marks.len());
-    }
-
     // ---- 术语匹配（总开关/最大条数走配置；缓存 key 纳入术语签名 → 增删即生效） ----
     let glossary_terms: Vec<(String, String)> = if cfg.glossary.enabled {
         let t = state(app).history.glossary_match(app, &text, cfg.glossary.max_terms);
@@ -554,7 +589,16 @@ async fn run_translation(
     let glossary_sig = default_hash(&glossary_sig);
 
     // ---- 译文缓存（key 纳入 apiFormat：换格式不得命中旧缓存，陷阱 15 同款） ----
-    let cache_key = translation_cache_key(&masked, &target, direction, glossary_sig, cfg.engine.api_format.as_str());
+    let (masked, marks, cache_key) = prepare_translation_request(
+        &text,
+        &target,
+        direction,
+        glossary_sig,
+        cfg.engine.api_format.as_str(),
+    );
+    if !marks.is_empty() {
+        eprintln!("[chatlingo] markers: {} protected segment(s)", marks.len());
+    }
     if let Some(cached) = state(app).cache.lock().unwrap().get(cache_key).cloned() {
         eprintln!("[chatlingo] cache hit ({} chars)", cached.chars().count());
         replay_translation(app, window, request_id, &text, &target, &cached);
