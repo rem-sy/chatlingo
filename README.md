@@ -17,7 +17,7 @@
 
 ## 界面一览
 
-**操作演示（早期版本）**
+**操作演示**
 
 ![Demo GIF](docs/screenshots/demo.gif)
 
