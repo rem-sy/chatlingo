@@ -94,6 +94,8 @@ jobs:
           if ($result.ExitCode -ne 0 -or (Get-Item -LiteralPath $installed).VersionInfo.ProductVersion -ne $previousVersion) {
             throw "Baseline installation of $previousVersion failed."
           }
+          node scripts/ocr-native-smoke.mjs $installed --installed --prepare-upgrade
+          if ($LASTEXITCODE -ne 0) { throw 'The previous installed version failed the upgrade baseline smoke.' }
 
       - name: Build (signed)
         env:
@@ -101,6 +103,12 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: npm run tauri build
+
+      - name: Run Rust regression tests
+        shell: pwsh
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}\target
+        run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib
 
       - name: Check signed artifacts and installer upgrade
         shell: pwsh
@@ -133,8 +141,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Browser smoke tests failed.' }
           node scripts/ocr-native-smoke.mjs $portable
           if ($LASTEXITCODE -ne 0) { throw 'Standalone smoke test failed.' }
-          node scripts/ocr-native-smoke.mjs $installed
+          node scripts/ocr-native-smoke.mjs $installed --installed --reuse-upgrade-profile
           if ($LASTEXITCODE -ne 0) { throw 'Installed executable smoke test failed.' }
+
+          $uninstaller = Join-Path (Split-Path -Parent $installed) 'uninstall.exe'
+          $remove = Start-Process -FilePath $uninstaller -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
+          if ($remove.ExitCode -ne 0 -or (Test-Path -LiteralPath $installed)) {
+            throw 'Uninstall did not remove the upgraded executable.'
+          }
+          Write-Output 'NSIS uninstall removed the upgraded executable.'
 
       - name: Generate latest.json (updater manifest)
         shell: pwsh

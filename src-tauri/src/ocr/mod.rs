@@ -3,13 +3,21 @@ use base64::Engine as _;
 use serde::Serialize;
 
 #[cfg(windows)]
-mod windows_ocr;
+mod bundled;
 #[cfg(windows)]
-pub(crate) use windows_ocr::{ensure_local_available, local_languages};
+mod windows_ocr;
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum LocalBackend {
+    Windows,
+    Bundled,
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LocalLanguages {
+    pub backend: LocalBackend,
     pub installed: Vec<LocalLanguage>,
     pub profile_language: Option<String>,
 }
@@ -18,19 +26,46 @@ pub(crate) struct LocalLanguages {
 pub(crate) struct LocalLanguage {
     pub tag: String,
     pub name: String,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub aliases: &'static [&'static str],
 }
 
 #[cfg(not(windows))]
 const LOCAL_UNAVAILABLE: &str = "本机截图识别需要 Windows 系统 OCR。";
 
 #[cfg(not(windows))]
-pub(crate) fn ensure_local_available() -> Result<(), String> {
+pub(crate) fn ensure_local_available(_language: &str) -> Result<(), String> {
     Err(LOCAL_UNAVAILABLE.into())
 }
 
 #[cfg(not(windows))]
 pub(crate) fn local_languages() -> Result<LocalLanguages, String> {
     Err(LOCAL_UNAVAILABLE.into())
+}
+
+#[cfg(windows)]
+fn local_backend() -> Result<LocalBackend, String> {
+    if windows_ocr::has_package_identity()? {
+        Ok(LocalBackend::Windows)
+    } else {
+        Ok(LocalBackend::Bundled)
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn ensure_local_available(language: &str) -> Result<(), String> {
+    match local_backend()? {
+        LocalBackend::Windows => Ok(()),
+        LocalBackend::Bundled => bundled::ensure_language_available(language),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn local_languages() -> Result<LocalLanguages, String> {
+    match local_backend()? {
+        LocalBackend::Windows => windows_ocr::local_languages(),
+        LocalBackend::Bundled => Ok(bundled::local_languages()),
+    }
 }
 
 pub(crate) async fn recognize_screenshot(
@@ -45,7 +80,6 @@ pub(crate) async fn recognize_screenshot(
 
     match capture_mode {
         OcrMode::Local => {
-            ensure_local_available()?;
             recognize_local(image, cfg.clipboard.ocr_language.clone()).await
         }
         OcrMode::Cloud => {
@@ -68,7 +102,10 @@ pub(crate) async fn recognize_screenshot(
 async fn recognize_local(image: String, language: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let png = decode_png_data_url(&image)?;
-        windows_ocr::recognize(&png, &language)
+        match local_backend()? {
+            LocalBackend::Windows => windows_ocr::recognize(&png, &language),
+            LocalBackend::Bundled => bundled::recognize(&png, &language),
+        }
     })
     .await
     .map_err(|e| format!("本机识别任务失败：{e}"))?
@@ -77,6 +114,26 @@ async fn recognize_local(image: String, language: String) -> Result<String, Stri
 #[cfg(not(windows))]
 async fn recognize_local(_image: String, _language: String) -> Result<String, String> {
     Err(LOCAL_UNAVAILABLE.into())
+}
+
+#[cfg(windows)]
+fn decode_ocr_pixels(png: &[u8], max_size: u32) -> Result<image::GrayImage, String> {
+    use image::{ImageFormat, ImageReader, Limits};
+    use std::io::Cursor;
+
+    let mut reader = ImageReader::with_format(Cursor::new(png), ImageFormat::Png);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    let mut image = reader
+        .decode()
+        .map_err(|_| "无法读取 PNG 截图。请重新框选，或缩小选区后重试。")?;
+    if image.width().max(image.height()) > max_size {
+        image = image.thumbnail(max_size, max_size);
+    }
+    Ok(image.into_luma8())
 }
 
 fn decode_png_data_url(image: &str) -> Result<Vec<u8>, String> {

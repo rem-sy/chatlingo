@@ -1,0 +1,4 @@
+[env]
+TESSERACT_RS_TESSDATA_VARIANT = "fast"
+TESSERACT_RS_TESSDATA_LANGUAGES = "eng,chi_sim,chi_tra,jpn,kor"
+TESSERACT_EMBED_LANGUAGES = "eng,chi_sim,chi_tra,jpn,kor"

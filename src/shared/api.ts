@@ -8,7 +8,8 @@ export type ApiFormat = 'openai-completions' | 'openai-responses' | 'anthropic-m
 export type OcrMode = 'local' | 'cloud'
 
 export interface OcrLanguages {
-  installed: { tag: string; name: string }[]
+  backend: 'windows' | 'bundled'
+  installed: { tag: string; name: string; aliases?: string[] }[]
   profileLanguage: string | null
 }
 

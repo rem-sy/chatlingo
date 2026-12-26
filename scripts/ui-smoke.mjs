@@ -40,7 +40,12 @@ function setup() {
       if (cmd === 'list_providers') return []
       if (cmd === 'list_ocr_languages') {
         if (window.testIPC.ocrUnavailable) throw Error('Windows 本机 OCR 需要 MSIX')
-        return { installed: [{ tag: 'en-US', name: 'English' }], profileLanguage: 'en-US' }
+        if (window.testIPC.bundledOcr) return {
+          backend: 'bundled',
+          installed: [{ tag: 'en-US', name: 'English' }, { tag: 'ja-JP', name: '日本語', aliases: ['ja'] }],
+          profileLanguage: 'en-US',
+        }
+        return { backend: 'windows', installed: [{ tag: 'en-US', name: 'English' }], profileLanguage: 'en-US' }
       }
       return null
     },
@@ -118,9 +123,12 @@ async function run() {
       await wait()
       check(language.disabled && document.querySelector('[role=alert]')?.textContent.includes('MSIX'), 'unavailable OCR backend is not explained')
       window.testIPC.ocrUnavailable = false
+      window.testIPC.bundledOcr = true
       reload.click()
       await wait()
       check(!language.disabled, 'retry did not recover the OCR language list')
+      check(language.value === 'ja-JP', 'saved alias did not select its bundled model')
+      check(document.body.innerText.includes('Tesseract'), 'bundled OCR engine is not identified')
       mode.value = 'cloud'
       mode.dispatchEvent(new Event('change', { bubbles: true }))
       await wait()

@@ -177,11 +177,11 @@
               <label for="ocr-mode">识别方式</label>
               <div class="field">
                 <select id="ocr-mode" v-model="cfg.clipboard.ocrMode">
-                  <option value="local">Windows 本机识别（离线）</option>
+                  <option value="local">本机识别（离线）</option>
                   <option value="cloud">云端视觉模型</option>
                 </select>
                 <span class="hint">{{ cfg.clipboard.ocrMode === 'local'
-                  ? '截图在本机识别。识别后的文字可以校对，再手动发起翻译。'
+                  ? localOcrDescription
                   : '每次框选后需确认，选区图片将发送到已配置的大模型服务。' }}</span>
               </div>
             </div>
@@ -189,7 +189,7 @@
               <label for="ocr-language">识别语言</label>
               <div class="field">
                 <div class="field-controls">
-                  <select id="ocr-language" v-model="cfg.clipboard.ocrLanguage" :disabled="ocrLoading || !ocrLanguages">
+                  <select id="ocr-language" v-model="ocrLanguageSelection" :disabled="ocrLoading || !ocrLanguages">
                     <option value="">{{ profileLanguageLabel }}</option>
                     <option v-if="missingOcrLanguage" :value="cfg.clipboard.ocrLanguage" disabled>
                       {{ cfg.clipboard.ocrLanguage }}（当前不可用）
@@ -201,9 +201,11 @@
                   <button :disabled="ocrLoading" @click="refreshOcrLanguages">{{ ocrLoading ? '读取中…' : '刷新语言' }}</button>
                 </div>
                 <span v-if="ocrError" class="hint" role="alert">{{ ocrError }}</span>
-                <span v-else-if="ocrLanguages && (!ocrLanguages.installed.length || missingOcrLanguage || (!cfg.clipboard.ocrLanguage && !ocrLanguages.profileLanguage))" class="hint" role="status">
-                  请选择已安装的语言，或在 Windows「语言和区域」中安装对应语言的光学字符识别功能后刷新。
-                </span>
+                <span v-else-if="ocrLanguageHelp" class="hint" role="status">{{ ocrLanguageHelp }}</span>
+                <details v-if="ocrLanguages?.backend === 'bundled'" class="ocr-notices">
+                  <summary>查看离线识别组件许可</summary>
+                  <pre>{{ ocrNotices }}</pre>
+                </details>
               </div>
             </div>
             <div v-if="cfg.clipboard.ocrMode === 'cloud'" class="form-row">
@@ -296,6 +298,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { invoke, type AppConfig, type ApiFormat, type OcrLanguages, type ProviderPreset, LANG_CATALOG, langDef, SUPPORTED_LANGS } from '../shared/api'
 import { check as updaterCheck, type Update } from '@tauri-apps/plugin-updater'
 import { relaunch } from '@tauri-apps/plugin-process'
+import ocrNotices from './ocr-notices.txt?raw'
 import { getVersion } from '@tauri-apps/api/app'
 import '../shared/base.css'
 import './settings.css'
@@ -316,15 +319,44 @@ const cfg = ref<AppConfig>(defaultCfg())
 const ocrLanguages = ref<OcrLanguages>()
 const ocrLoading = ref(false)
 const ocrError = ref('')
+const savedOcrLanguage = computed(() => {
+  const saved = cfg.value.clipboard.ocrLanguage.toLowerCase()
+  return ocrLanguages.value?.installed.find(({ tag, aliases }) =>
+    [tag, ...(aliases ?? [])].some(value => value.toLowerCase() === saved),
+  )
+})
 const missingOcrLanguage = computed(() => Boolean(
-  cfg.value.clipboard.ocrLanguage && ocrLanguages.value &&
-  !ocrLanguages.value.installed.some(({ tag }) => tag === cfg.value.clipboard.ocrLanguage),
+  cfg.value.clipboard.ocrLanguage && ocrLanguages.value && !savedOcrLanguage.value,
 ))
+const ocrLanguageSelection = computed({
+  get: () => savedOcrLanguage.value?.tag ?? cfg.value.clipboard.ocrLanguage,
+  set: (tag: string) => { cfg.value.clipboard.ocrLanguage = tag },
+})
 const profileLanguageLabel = computed(() => {
   const tag = ocrLanguages.value?.profileLanguage
-  if (!tag) return 'Windows 首选语言'
-  const name = ocrLanguages.value?.installed.find((language) => language.tag === tag)?.name ?? tag
-  return `Windows 首选语言（${name}）`
+  if (!tag) return '自动'
+  const name = ocrLanguages.value?.installed.find(language => language.tag === tag)?.name ?? tag
+  return `自动（${name}）`
+})
+const localOcrDescription = computed(() => {
+  const backend = ocrLanguages.value?.backend
+  if (backend === 'bundled') return '使用随附的 Tesseract 离线识别。识别后的文字可校对，再手动翻译。'
+  if (backend === 'windows') return '使用 Windows 系统 OCR。识别后的文字可校对，再手动翻译。'
+  return '截图在本机识别。识别后的文字可校对，再手动翻译。'
+})
+const ocrLanguageHelp = computed(() => {
+  const languages = ocrLanguages.value
+  if (!languages) return ''
+  if (languages.backend === 'bundled') {
+    if (!languages.installed.length) return '当前安装缺少离线语言包。请重新安装 ChatLingo。'
+    if (missingOcrLanguage.value) return '随附离线识别不支持当前语言，请从列表中选择。'
+    return ''
+  }
+  if (!languages.installed.length || missingOcrLanguage.value
+    || (!cfg.value.clipboard.ocrLanguage && !languages.profileLanguage)) {
+    return '请选择已安装的语言，或在 Windows「语言和区域」中安装对应语言的光学字符识别功能后刷新。'
+  }
+  return ''
 })
 watch([page, () => cfg.value.clipboard.ocrMode], ([section, mode]) => {
   if (section === 'capture' && mode === 'local') void refreshOcrLanguages()

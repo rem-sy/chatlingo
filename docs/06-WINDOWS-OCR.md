@@ -1,4 +1,14 @@
-# Windows OCR review milestone
+# Windows screenshot OCR
+
+The Windows EXE and NSIS candidate embeds Tesseract and five CPU language packs. The local setting uses Windows OCR when the running process has MSIX package identity. It uses the bundled engine in a standard EXE process. The settings page identifies the engine and displays its available languages. Older configurations still default to local OCR and keep their saved vision model. An unsupported explicit language prompts the user to choose a listed one.
+
+Builds pin Tesseract and its source and language hashes through `tesseract-rs` and the Cargo lockfile. The five fast models are selected in `.cargo/config.toml`. Recognition uses the embedded model data and never downloads a language pack at runtime. The settings page contains the component licenses. Cloud OCR still requires selecting the cloud mode and confirming each crop.
+
+The v1.4.0 prompt occurred before the selection overlay because NSIS started a process without MSIX package identity. The Windows SDK can pack the exact public v1.4.0 executable into a review MSIX. A trusted code-signing certificate is required to install it on ordinary machines. The existing Tauri updater key signs NSIS updater payloads. An MSIX publication would also need a package update channel that does not launch the NSIS updater.
+
+[Windows.Media.Ocr support](https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr#remarks) · [MSIX signing](https://learn.microsoft.com/en-us/windows/msix/package/signing-package-overview) · [Tesseract](https://github.com/tesseract-ocr/tesseract)
+
+## v1.4.0 development record
 
 The `codex/windows-ocr` review branch builds on `optimization/2026-12-26` and keeps version 1.3.2. It adds an editable screenshot OCR flow with a Windows package-identity check and explicit consent before each cloud upload.
 

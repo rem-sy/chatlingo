@@ -1332,11 +1332,11 @@ fn show_screenshot_error(app: &AppHandle, error: &str) {
 /// 统一翻译面板点「截图」：选区文字识别后回填输入框
 #[tauri::command]
 fn request_screenshot(app: AppHandle) -> Result<(), String> {
-    let mode = state(&app).config.lock().unwrap().clipboard.ocr_mode;
-    if mode == OcrMode::Local {
-        ocr::ensure_local_available()?;
+    let clipboard = state(&app).config.lock().unwrap().clipboard.clone();
+    if clipboard.ocr_mode == OcrMode::Local {
+        ocr::ensure_local_available(&clipboard.ocr_language)?;
     }
-    start_screenshot(&app, mode);
+    start_screenshot(&app, clipboard.ocr_mode);
     Ok(())
 }
 
@@ -1360,7 +1360,7 @@ async fn submit_screenshot(
     let bar = app.get_webview_window(QUICKBAR);
     if let Some(b) = &bar {
         let status = match ocr_mode {
-            OcrMode::Local => "正在使用 Windows 本机识别…",
+            OcrMode::Local => "正在本机识别…",
             OcrMode::Cloud => "正在使用已选的云端视觉模型识别…",
         };
         let _ = b.emit("quickbar-chunk-status", serde_json::json!({ "text": status }));
