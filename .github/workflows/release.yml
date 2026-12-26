@@ -15,7 +15,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
           persist-credentials: false
 
       - uses: actions/setup-node@v4
@@ -50,6 +49,41 @@ jobs:
           "setup=ChatLingo_${version}_x64-setup.exe" >> $env:GITHUB_OUTPUT
 
       # .cargo/config.toml 鎶?target-dir 鎸囧埌 C:/chatlingo-target锛堟湰鏈轰腑鏂囪矾寰勮閬匡級锛?      # CI 涓婄敤 env 瑕嗙洊鍥炲伐浣滃尯鍐呯殑 ASCII 璺緞
+      - name: Prepare verified installer upgrade baseline
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $previous = gh release view --repo $env:GITHUB_REPOSITORY --json tagName --jq .tagName
+          if ($LASTEXITCODE -ne 0 -or $previous -notmatch '^v\d+\.\d+\.\d+$' -or $previous -eq $env:GITHUB_REF_NAME) {
+            throw 'Could not identify the previous published version.'
+          }
+          $temp = Join-Path $env:RUNNER_TEMP 'chatlingo-release-verification'
+          New-Item -ItemType Directory -Path $temp | Out-Null
+          $toolTarget = Join-Path $temp 'verifier-target'
+          cargo build --locked --manifest-path scripts/updater-verifier/Cargo.toml --target-dir $toolTarget
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot build the updater signature verifier.' }
+          $verifier = Join-Path $toolTarget 'debug/chatlingo-updater-verifier.exe'
+          $publicKey = Join-Path $temp 'updater.pub'
+          $tauri = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          [IO.File]::WriteAllBytes($publicKey, [Convert]::FromBase64String($tauri.plugins.updater.pubkey))
+          $previousVersion = $previous.TrimStart('v')
+          $baseline = Join-Path $temp "ChatLingo_${previousVersion}_x64-setup.exe"
+          $baselineUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$previous/$(Split-Path -Leaf $baseline)"
+          Invoke-WebRequest $baselineUrl -OutFile $baseline
+          Invoke-WebRequest "$baselineUrl.sig" -OutFile "$baseline.sig"
+          $signature = Join-Path $temp 'baseline.sig'
+          [IO.File]::WriteAllBytes($signature, [Convert]::FromBase64String((Get-Content "$baseline.sig" -Raw).Trim()))
+          & $verifier $publicKey $signature $baseline
+          if ($LASTEXITCODE -ne 0) { throw 'The previous installer failed signature verification.' }
+
+          $installed = Join-Path $env:LOCALAPPDATA 'ChatLingo/chatlingo.exe'
+          $result = Start-Process -FilePath $baseline -ArgumentList '/S /NS' -WindowStyle Hidden -Wait -PassThru
+          if ($result.ExitCode -ne 0 -or (Get-Item -LiteralPath $installed).VersionInfo.ProductVersion -ne $previousVersion) {
+            throw "Baseline installation of $previousVersion failed."
+          }
+
       - name: Build (signed)
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}\target
@@ -71,42 +105,18 @@ jobs:
               throw "Unexpected Windows version in $exe."
             }
           }
-
-          $temp = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'chatlingo-release-verification')
+          $temp = Join-Path $env:RUNNER_TEMP 'chatlingo-release-verification'
           $publicKey = Join-Path $temp 'updater.pub'
-          $tauri = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
-          [IO.File]::WriteAllBytes($publicKey, [Convert]::FromBase64String($tauri.plugins.updater.pubkey))
-          $verifier = Join-Path $temp 'verify-updater-signature.exe'
-          $library = Get-ChildItem 'target/release/deps' -Filter 'libminisign_verify-*.rlib' | Select-Object -First 1
-          if (-not $library) { throw 'The updater signing library was not built.' }
-          rustc --edition 2021 --extern "minisign_verify=$($library.FullName)" scripts/verify-updater-signature.rs -o $verifier
-          if ($LASTEXITCODE -ne 0) { throw 'Cannot build the updater signature verifier.' }
-          function Assert-InstallerSignature($installer) {
-            $signature = Join-Path $temp 'updater.sig'
-            $encoded = (Get-Content -LiteralPath "$installer.sig" -Raw).Trim()
-            [IO.File]::WriteAllBytes($signature, [Convert]::FromBase64String($encoded))
-            & $verifier $publicKey $signature $installer
-            if ($LASTEXITCODE -ne 0) { throw "Invalid updater signature for $installer." }
-          }
-          Assert-InstallerSignature $setup
+          $signature = Join-Path $temp 'setup.sig'
+          [IO.File]::WriteAllBytes($signature, [Convert]::FromBase64String((Get-Content "$setup.sig" -Raw).Trim()))
+          & (Join-Path $temp 'verifier-target/debug/chatlingo-updater-verifier.exe') $publicKey $signature $setup
+          if ($LASTEXITCODE -ne 0) { throw 'The new installer failed signature verification.' }
 
-          $previous = (git describe --tags --abbrev=0 HEAD^).Trim()
-          $previousVersion = $previous.TrimStart('v')
-          $baseline = Join-Path $temp "ChatLingo_${previousVersion}_x64-setup.exe"
-          $baselineUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$previous/$(Split-Path -Leaf $baseline)"
-          Invoke-WebRequest $baselineUrl -OutFile $baseline
-          Invoke-WebRequest "$baselineUrl.sig" -OutFile "$baseline.sig"
-          Assert-InstallerSignature $baseline
           $installed = Join-Path $env:LOCALAPPDATA 'ChatLingo/chatlingo.exe'
-          function Install-AndCheck($installer, $arguments, $expected) {
-            $result = Start-Process -FilePath $installer -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
-            if ($result.ExitCode -ne 0) { throw "Installer exit code $($result.ExitCode)." }
-            if ((Get-Item -LiteralPath $installed).VersionInfo.ProductVersion -ne $expected) {
-              throw "Expected installed version $expected."
-            }
+          $result = Start-Process -FilePath $setup -ArgumentList '/S /UPDATE /NS' -WindowStyle Hidden -Wait -PassThru
+          if ($result.ExitCode -ne 0 -or (Get-Item -LiteralPath $installed).VersionInfo.ProductVersion -ne $version) {
+            throw "Installer upgrade to $version failed."
           }
-          Install-AndCheck $baseline '/S /NS' $previousVersion
-          Install-AndCheck $setup '/S /UPDATE /NS' $version
           node scripts/ui-smoke.mjs dist
           if ($LASTEXITCODE -ne 0) { throw 'Browser smoke tests failed.' }
           node scripts/ocr-native-smoke.mjs $portable
