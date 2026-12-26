@@ -30,7 +30,8 @@ async function listen(server) {
 }
 
 async function findQuickbar(port, app) {
-  for (let attempt = 0; attempt < 40; attempt++) {
+  const startupDeadline = Date.now() + 60000
+  while (Date.now() < startupDeadline) {
     if (app.exitCode !== null) throw Error('Review process exited with code ' + app.exitCode)
     const targets = await fetch('http://127.0.0.1:' + port + '/json/list', { signal: AbortSignal.timeout(500) })
       .then(result => result.json())
@@ -81,7 +82,7 @@ async function smoke() {
   const debugPort = await listen(portProbe)
   portProbe.close()
 
-  const profile = await mkdtemp(join(resolve(process.env.TEMP), 'chatlingo-ocr-smoke-'))
+  const profile = await mkdtemp(join(resolve(process.env.RUNNER_TEMP || process.env.TEMP), 'chatlingo-ocr-smoke-'))
   const exe = join(profile, 'chatlingo.exe')
   await copyFile(resolve(binary), exe)
   await writeFile(join(profile, 'chatlingo.portable'), '')
@@ -97,7 +98,7 @@ async function smoke() {
       ...process.env,
       HTTP_PROXY: 'http://127.0.0.1:1', HTTPS_PROXY: 'http://127.0.0.1:1', NO_PROXY: '127.0.0.1,localhost',
       WEBVIEW2_USER_DATA_FOLDER: join(profile, 'webview'),
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=' + debugPort,
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-address=127.0.0.1 --remote-debugging-port=' + debugPort,
     },
   })
   let socket

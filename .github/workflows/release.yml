@@ -11,7 +11,8 @@ permissions:
 
 jobs:
   build:
-    runs-on: windows-latest
+    # The WebView2 loopback debugger is available on this image.
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
         with:
