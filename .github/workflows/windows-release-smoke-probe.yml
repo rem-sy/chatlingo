@@ -6,7 +6,11 @@ permissions:
   contents: read
 jobs:
   startup:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [windows-latest, windows-2022]
+    runs-on: ${{ matrix.image }}
     timeout-minutes: 6
     steps:
       - uses: actions/checkout@v4

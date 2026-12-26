@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { copyFile, mkdir, mkdtemp, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
@@ -91,7 +91,7 @@ async function smoke() {
   const debugPort = await listen(portProbe)
   portProbe.close()
 
-  const profile = await mkdtemp(join(resolve(process.env.TEMP), 'chatlingo-ocr-smoke-'))
+  const profile = await mkdtemp(join(resolve(process.env.RUNNER_TEMP || process.env.TEMP), 'chatlingo-ocr-smoke-'))
   const exe = join(profile, 'chatlingo.exe')
   await copyFile(resolve(binary), exe)
   await writeFile(join(profile, 'chatlingo.portable'), '')
@@ -107,7 +107,7 @@ async function smoke() {
       ...process.env,
       HTTP_PROXY: 'http://127.0.0.1:1', HTTPS_PROXY: 'http://127.0.0.1:1', NO_PROXY: '127.0.0.1,localhost',
       WEBVIEW2_USER_DATA_FOLDER: join(profile, 'webview'),
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=' + debugPort,
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-address=127.0.0.1 --remote-debugging-port=' + debugPort,
     },
   })
   let startupLog = ''
@@ -173,6 +173,25 @@ async function smoke() {
     console.log('Native OCR gate, consent, image validation and loopback retry passed for ' + resolve(binary))
   } catch (error) {
     if (startupLog) console.error(startupLog)
+    if (startupOnly && process.env.GITHUB_ACTIONS === 'true') {
+      const inspect = [
+        "$children = Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe'\"",
+        '$children | ForEach-Object {',
+        '  [pscustomobject]@{',
+        '    Id=$_.ProcessId; Parent=$_.ParentProcessId;',
+        "    UsesDebugPort=$_.CommandLine -match 'remote-debugging-port';",
+        "    UsesProfile=$_.CommandLine -match 'chatlingo-ocr-smoke';",
+        '    Listening=(@(Get-NetTCPConnection -State Listen -OwningProcess $_.ProcessId -ErrorAction SilentlyContinue).Count)',
+        '  }',
+        '} | ConvertTo-Json -Compress',
+      ].join('\n')
+      console.error('Expected debug port:', debugPort, 'app PID:', app.pid)
+      try {
+        console.error(execFileSync('pwsh.exe', ['-NoProfile', '-Command', inspect], { encoding: 'utf8', timeout: 20000 }))
+      } catch {
+        console.error('Could not inspect the runner WebView processes.')
+      }
+    }
     throw error
   } finally {
     socket?.close()
