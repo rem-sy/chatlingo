@@ -6,8 +6,8 @@ import { createServer } from 'node:http'
 import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
-// Run against an unpackaged review build with identifier com.remsy.chatlingo.ocrreview.
-const reviewIdentifier = 'com.remsy.chatlingo.ocrreview'
+// The disposable GitHub runner can also test official artifacts.
+const expectedIdentifier = process.env.GITHUB_ACTIONS === 'true' ? 'com.remsy.chatlingo' : 'com.remsy.chatlingo.ocrreview'
 const binary = process.argv[2]
 assert.ok(binary, 'Pass the review chatlingo.exe path')
 
@@ -112,7 +112,7 @@ async function smoke() {
       if (await evaluate("Boolean(window.__TAURI_INTERNALS__?.invoke && document.querySelector('textarea'))")) break
       await delay(100)
     }
-    assert.equal(await invoke('plugin:app|identifier'), reviewIdentifier)
+    assert.equal(await invoke('plugin:app|identifier'), expectedIdentifier)
 
     const png = await evaluate("(" + (() => {
       const canvas = document.createElement('canvas')

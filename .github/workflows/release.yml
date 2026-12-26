@@ -14,6 +14,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -29,6 +32,23 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Check release version
+        id: version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -ne 'tag' -or $env:GITHUB_REF_NAME -notmatch '^v\d+\.\d+\.\d+$') {
+            throw 'Choose a version tag to release.'
+          }
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $package = Get-Content package.json -Raw | ConvertFrom-Json
+          $lock = Get-Content package-lock.json -Raw | ConvertFrom-Json -AsHashtable
+          $tauri = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          $cargo = [regex]::Match((Get-Content src-tauri/Cargo.toml -Raw), '(?m)^version = "([^"]+)"')
+          $cargoLock = [regex]::Match((Get-Content src-tauri/Cargo.lock -Raw), '(?m)^name = "chatlingo"\r?\nversion = "([^"]+)"')
+          $versions = @($package.version, $lock.version, $lock.packages[''].version, $tauri.version, $cargo.Groups[1].Value, $cargoLock.Groups[1].Value)
+          if ($versions | Where-Object { $_ -ne $version }) { throw "Version files must match $env:GITHUB_REF_NAME." }
+          "setup=ChatLingo_${version}_x64-setup.exe" >> $env:GITHUB_OUTPUT
+
       # .cargo/config.toml 鎶?target-dir 鎸囧埌 C:/chatlingo-target锛堟湰鏈轰腑鏂囪矾寰勮閬匡級锛?      # CI 涓婄敤 env 瑕嗙洊鍥炲伐浣滃尯鍐呯殑 ASCII 璺緞
       - name: Build (signed)
         env:
@@ -36,6 +56,63 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: npm run tauri build
+
+      - name: Check signed artifacts and installer upgrade
+        shell: pwsh
+        env:
+          SETUP_NAME: ${{ steps.version.outputs.setup }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $setup = (Resolve-Path "target/release/bundle/nsis/$env:SETUP_NAME").Path
+          $portable = (Resolve-Path 'target/release/chatlingo.exe').Path
+          foreach ($exe in @($setup, $portable)) {
+            if ((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -ne $version) {
+              throw "Unexpected Windows version in $exe."
+            }
+          }
+
+          $temp = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'chatlingo-release-verification')
+          $publicKey = Join-Path $temp 'updater.pub'
+          $tauri = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          [IO.File]::WriteAllBytes($publicKey, [Convert]::FromBase64String($tauri.plugins.updater.pubkey))
+          $verifier = Join-Path $temp 'verify-updater-signature.exe'
+          $library = Get-ChildItem 'target/release/deps' -Filter 'libminisign_verify-*.rlib' | Select-Object -First 1
+          if (-not $library) { throw 'The updater signing library was not built.' }
+          rustc --edition 2021 --extern "minisign_verify=$($library.FullName)" scripts/verify-updater-signature.rs -o $verifier
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot build the updater signature verifier.' }
+          function Assert-InstallerSignature($installer) {
+            $signature = Join-Path $temp 'updater.sig'
+            $encoded = (Get-Content -LiteralPath "$installer.sig" -Raw).Trim()
+            [IO.File]::WriteAllBytes($signature, [Convert]::FromBase64String($encoded))
+            & $verifier $publicKey $signature $installer
+            if ($LASTEXITCODE -ne 0) { throw "Invalid updater signature for $installer." }
+          }
+          Assert-InstallerSignature $setup
+
+          $previous = (git describe --tags --abbrev=0 HEAD^).Trim()
+          $previousVersion = $previous.TrimStart('v')
+          $baseline = Join-Path $temp "ChatLingo_${previousVersion}_x64-setup.exe"
+          $baselineUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$previous/$(Split-Path -Leaf $baseline)"
+          Invoke-WebRequest $baselineUrl -OutFile $baseline
+          Invoke-WebRequest "$baselineUrl.sig" -OutFile "$baseline.sig"
+          Assert-InstallerSignature $baseline
+          $installed = Join-Path $env:LOCALAPPDATA 'ChatLingo/chatlingo.exe'
+          function Install-AndCheck($installer, $arguments, $expected) {
+            $result = Start-Process -FilePath $installer -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
+            if ($result.ExitCode -ne 0) { throw "Installer exit code $($result.ExitCode)." }
+            if ((Get-Item -LiteralPath $installed).VersionInfo.ProductVersion -ne $expected) {
+              throw "Expected installed version $expected."
+            }
+          }
+          Install-AndCheck $baseline '/S /NS' $previousVersion
+          Install-AndCheck $setup '/S /UPDATE /NS' $version
+          node scripts/ui-smoke.mjs dist
+          if ($LASTEXITCODE -ne 0) { throw 'Browser smoke tests failed.' }
+          node scripts/ocr-native-smoke.mjs $portable
+          if ($LASTEXITCODE -ne 0) { throw 'Standalone smoke test failed.' }
+          node scripts/ocr-native-smoke.mjs $installed
+          if ($LASTEXITCODE -ne 0) { throw 'Installed executable smoke test failed.' }
 
       - name: Generate latest.json (updater manifest)
         shell: pwsh
@@ -66,10 +143,41 @@ jobs:
         with:
           name: ChatLingo ${{ github.ref_name }}
           body_path: release-notes.md
+          draft: true
+          fail_on_unmatched_files: true
           files: |
-            target/release/bundle/nsis/ChatLingo_*_x64-setup.exe
-            target/release/bundle/nsis/ChatLingo_*_x64-setup.exe.sig
+            target/release/bundle/nsis/${{ steps.version.outputs.setup }}
+            target/release/bundle/nsis/${{ steps.version.outputs.setup }}.sig
             target/release/chatlingo.exe
             latest.json
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify uploaded assets and publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SETUP_NAME: ${{ steps.version.outputs.setup }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $releases = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=20" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot read draft releases.' }
+          $draft = $releases | Where-Object { $_.tag_name -eq $tag -and $_.draft } | Select-Object -First 1
+          if (-not $draft) { throw "Draft $tag was not found." }
+          $paths = @(
+            "target/release/bundle/nsis/$env:SETUP_NAME",
+            "target/release/bundle/nsis/$env:SETUP_NAME.sig",
+            'target/release/chatlingo.exe',
+            'latest.json'
+          )
+          if ($draft.assets.Count -ne $paths.Count) { throw 'Draft assets are incomplete.' }
+          foreach ($path in $paths) {
+            $file = Get-Item -LiteralPath $path
+            $asset = $draft.assets | Where-Object { $_.name -eq $file.Name } | Select-Object -First 1
+            $digest = 'sha256:' + (Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant()
+            if ($asset.state -ne 'uploaded' -or $asset.size -ne $file.Length -or $asset.digest -ne $digest) {
+              throw "Draft asset verification failed for $($file.Name)."
+            }
+          }
+          gh release edit $tag --repo $env:GITHUB_REPOSITORY --draft=false --latest
+          if ($LASTEXITCODE -ne 0) { throw "Publishing $tag failed." }
