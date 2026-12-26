@@ -109,6 +109,19 @@ pub struct ClipboardConfig {
     /// 视觉模型（截图 OCR 用），留空则复用主力模型
     #[serde(default)]
     pub vision_model: String,
+    #[serde(default)]
+    pub ocr_mode: OcrMode,
+    /// Windows OCR 语言标签，空字符串表示跟随 Windows 首选语言。
+    #[serde(default)]
+    pub ocr_language: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OcrMode {
+    #[default]
+    Local,
+    Cloud,
 }
 
 fn default_min_len() -> usize {
@@ -121,6 +134,8 @@ impl Default for ClipboardConfig {
             monitor: true,
             min_length: default_min_len(),
             vision_model: String::new(),
+            ocr_mode: OcrMode::Local,
+            ocr_language: String::new(),
         }
     }
 }

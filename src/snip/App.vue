@@ -11,7 +11,8 @@
     <div v-if="rect.w && rect.h" class="selection" :style="rectStyle"></div>
     <div class="capture-hint" @pointerdown.stop>
       <span v-if="selecting" aria-hidden="true">{{ dimensions }}</span>
-      <span v-else role="status">{{ error || (imgUrl ? '拖动选取需要识别的文字区域' : '正在载入屏幕…') }}</span>
+      <span v-else role="status">{{ hint }}</span>
+      <button v-if="pendingCrop" class="primary" @click="confirmCloud">发送选区</button>
       <button class="quiet" aria-label="取消截图" @click="cancel">取消 <kbd>Esc</kbd></button>
     </div>
   </div>
@@ -20,18 +21,27 @@
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue'
 import { listen } from '@tauri-apps/api/event'
-import { invoke } from '../shared/api'
+import { invoke, type OcrMode } from '../shared/api'
 import '../shared/base.css'
 
 const imgUrl = ref('')
 const imgEl = ref<HTMLImageElement>()
 const selecting = ref(false)
 const error = ref('')
+const ocrMode = ref<OcrMode>()
+const pendingCrop = ref('')
 const rect = ref({ x: 0, y: 0, w: 0, h: 0 })
 let startX = 0
 let startY = 0
 let pointerId: number | null = null
 let submitting = false
+
+const hint = computed(() => {
+  if (error.value) return error.value
+  if (pendingCrop.value) return '将这块截图发送到已配置的云端视觉模型？'
+  if (!imgUrl.value) return '正在载入屏幕…'
+  return ocrMode.value === 'cloud' ? '拖动选择要发送的区域' : '拖动选区以在本机识别文字'
+})
 
 const rectStyle = computed(() => ({
   left: `${rect.value.x}px`,
@@ -53,7 +63,7 @@ const dimStyle = computed(() => {
 })
 
 function onDown(event: PointerEvent) {
-  if (!event.isPrimary || event.button !== 0 || submitting || !imgEl.value?.naturalWidth) return
+  if (!event.isPrimary || event.button !== 0 || submitting || pendingCrop.value || !ocrMode.value || !imgEl.value?.naturalWidth) return
   startX = event.clientX
   startY = event.clientY
   pointerId = event.pointerId
@@ -85,12 +95,13 @@ function clearSelection() {
 async function onUp(event: PointerEvent) {
   if (event.pointerId !== pointerId) return
   onMove(event)
-  const { x, y, w, h } = rect.value
+  const area = rect.value
+  const { x, y, w, h } = area
   clearSelection()
   const img = imgEl.value
-  if (!img || w < 8 || h < 8) return
+  const mode = ocrMode.value
+  if (!mode || !img || w < 8 || h < 8) return
 
-  submitting = true
   try {
     const sx = img.naturalWidth / img.width
     const sy = img.naturalHeight / img.height
@@ -100,9 +111,34 @@ async function onUp(event: PointerEvent) {
     const ctx = canvas.getContext('2d')
     if (!ctx) throw new Error('无法读取截图')
     ctx.drawImage(img, x * sx, y * sy, w * sx, h * sy, 0, 0, canvas.width, canvas.height)
-    await invoke('submit_screenshot', { image: canvas.toDataURL('image/png') })
+    const crop = canvas.toDataURL('image/png')
+    if (mode === 'cloud') {
+      rect.value = area
+      pendingCrop.value = crop
+    } else {
+      await submitCrop(crop, mode)
+    }
   } catch (e) {
     error.value = `识别失败：${e}`
+  }
+}
+
+async function confirmCloud() {
+  if (submitting || !pendingCrop.value || ocrMode.value !== 'cloud') return
+  try {
+    await submitCrop(pendingCrop.value, 'cloud')
+  } catch (e) {
+    error.value = `识别失败：${e}`
+  }
+}
+
+async function submitCrop(image: string, mode: OcrMode) {
+  submitting = true
+  pendingCrop.value = ''
+  imgUrl.value = ''
+  clearSelection()
+  try {
+    await invoke('submit_screenshot', { image, ocrMode: mode, cloudConfirmed: mode === 'cloud' })
   } finally {
     submitting = false
   }
@@ -111,6 +147,7 @@ async function onUp(event: PointerEvent) {
 function cancel() {
   clearSelection()
   imgUrl.value = ''
+  pendingCrop.value = ''
   error.value = ''
   void invoke('cancel_screenshot')
 }
@@ -119,9 +156,11 @@ onMounted(async () => {
   window.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') cancel()
   })
-  await listen<{ image: string }>('snip-image', (event) => {
+  await listen<{ image: string; ocrMode: OcrMode }>('snip-image', (event) => {
     clearSelection()
+    pendingCrop.value = ''
     error.value = ''
+    ocrMode.value = event.payload.ocrMode
     imgUrl.value = event.payload.image
   })
 })

@@ -29,7 +29,19 @@ function setup() {
         found.push(args.handler); listeners.set(args.event, found)
         return args.handler
       }
-      if (cmd === 'get_config') return {quickbar:{targetLangs:['en','ja'],defaultTarget:'en'},outputTarget:'zh-CN'}
+      if (cmd === 'get_config') return {
+        engine: { enabled: true, apiFormat: 'openai-completions' },
+        deepl: { enabled: false }, aliyun: { enabled: false },
+        glossary: { enabled: true, maxTerms: 30 },
+        quickbar: { targetLangs: ['en', 'ja'], defaultTarget: 'en' },
+        clipboard: { monitor: false, minLength: 20, visionModel: '', ocrMode: 'local', ocrLanguage: 'ja' },
+        outputTarget: 'zh-CN',
+      }
+      if (cmd === 'list_providers') return []
+      if (cmd === 'list_ocr_languages') {
+        if (window.testIPC.ocrUnavailable) throw Error('Windows 本机 OCR 需要 MSIX')
+        return { installed: [{ tag: 'en-US', name: 'English' }], profileLanguage: 'en-US' }
+      }
       return null
     },
   }
@@ -43,7 +55,9 @@ async function run() {
   const setText = (el,text) => { el.value=text; el.dispatchEvent(new Event('input',{bubbles:true})) }
   try {
     const quick = location.pathname.includes('quickbar')
-    const ready = quick ? 'get_config' : 'panel_ready'
+    const settings = location.pathname.includes('settings')
+    const snip = location.pathname.includes('snip')
+    const ready = quick || settings ? 'get_config' : snip ? 'plugin:event|listen' : 'panel_ready'
     for(let i=0;i<60 && !seen(ready);i++) await wait()
     check(seen(ready), 'native mock not ready')
     await wait()
@@ -88,6 +102,58 @@ async function run() {
       const failed=document.querySelectorAll('.result')[2]
       check(failed.querySelector('.feedback.error').textContent==='Synthetic unavailable provider','per-engine failure missing')
       check(failed.querySelector('.result-actions button:last-child').disabled,'failed engine can be pasted')
+    } else if (settings) {
+      const captureSettings = [...document.querySelectorAll('nav button')].find(button => button.textContent === '剪贴板与截图')
+      captureSettings.click()
+      for (let i = 0; i < 60 && !seen('list_ocr_languages'); i++) await wait()
+      await wait()
+      const mode = document.querySelector('#ocr-mode')
+      const language = document.querySelector('#ocr-language')
+      check(mode.value === 'local', 'local OCR is not selected')
+      check([...language.options].some(option => option.value === 'en-US'), 'native OCR language is missing')
+      check(language.selectedOptions[0]?.disabled && language.value === 'ja', 'missing saved language is not marked')
+      const reload = [...document.querySelectorAll('button')].find(button => button.textContent === '刷新语言')
+      window.testIPC.ocrUnavailable = true
+      reload.click()
+      await wait()
+      check(language.disabled && document.querySelector('[role=alert]')?.textContent.includes('MSIX'), 'unavailable OCR backend is not explained')
+      window.testIPC.ocrUnavailable = false
+      reload.click()
+      await wait()
+      check(!language.disabled, 'retry did not recover the OCR language list')
+      mode.value = 'cloud'
+      mode.dispatchEvent(new Event('change', { bubbles: true }))
+      await wait()
+      check(document.querySelector('#vision-model'), 'explicit cloud mode does not expose model settings')
+    } else if (snip) {
+      const overlay = document.querySelector('.snip')
+      overlay.setPointerCapture = () => {} // A synthetic PointerEvent has no OS pointer to capture.
+      const canvas = document.createElement('canvas')
+      canvas.width = 100
+      canvas.height = 60
+      canvas.getContext('2d').fillRect(0, 0, 100, 60)
+      const image = canvas.toDataURL('image/png')
+      async function select(ocrMode) {
+        emit('snip-image', { image, ocrMode })
+        for (let i = 0; i < 60 && !document.querySelector('.capture')?.naturalWidth; i++) await wait()
+        check(document.querySelector('.capture')?.naturalWidth === 100, 'synthetic image did not load')
+        for (const [type, clientX, clientY] of [['pointerdown', 10, 10], ['pointerup', 90, 55]]) {
+          overlay.dispatchEvent(new PointerEvent(type, { pointerId: 1, isPrimary: true, clientX, clientY }))
+        }
+        await wait()
+      }
+      const submissions = () => window.testIPC.calls.filter(([command]) => command === 'submit_screenshot')
+      await select('local')
+      check(submissions().length === 1 && last('submit_screenshot')[1].ocrMode === 'local' && !last('submit_screenshot')[1].cloudConfirmed, 'local OCR did not submit a local-only crop')
+      await select('cloud')
+      check(submissions().length === 1 && document.querySelector('.capture-hint .primary'), 'cloud OCR submitted before confirmation')
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+      await wait()
+      check(submissions().length === 1 && seen('cancel_screenshot'), 'canceled cloud OCR submitted a crop')
+      await select('cloud')
+      document.querySelector('.capture-hint .primary').click()
+      await wait()
+      check(submissions().length === 2 && last('submit_screenshot')[1].ocrMode === 'cloud' && last('submit_screenshot')[1].cloudConfirmed, 'confirmed cloud OCR did not submit exactly once')
     } else {
       emit('panel-start',{original:'Synthetic original',outputTarget:'zh-CN',compare:false})
       emit('panel-chunk',{text:'**Strong** text <img src="/beacon.png"><video src="/media.mp4"></video><svg></svg>'})
@@ -139,6 +205,8 @@ async function smoke(page) {
 try {
   await smoke('quickbar')
   await smoke('panel')
+  await smoke('settings')
+  await smoke('snip')
   assert.equal(resourceRequests,0,'Markdown tried to fetch a remote resource')
   console.log('All browser smoke checks passed; no remote assets requested.')
 } finally {server.close()}

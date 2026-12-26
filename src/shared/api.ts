@@ -5,6 +5,12 @@ export const invoke = <T>(cmd: string, args?: Record<string, unknown>): Promise<
 
 /** 大模型渠道接口格式（与 Rust 端 config::ApiFormat 对齐） */
 export type ApiFormat = 'openai-completions' | 'openai-responses' | 'anthropic-messages'
+export type OcrMode = 'local' | 'cloud'
+
+export interface OcrLanguages {
+  installed: { tag: string; name: string }[]
+  profileLanguage: string | null
+}
 
 /** 渠道预设（src-tauri/providers.json，Rust include_str! 嵌入同一份） */
 export interface ProviderPreset {
@@ -65,6 +71,8 @@ export interface AppConfig {
     monitor: boolean
     minLength: number
     visionModel: string
+    ocrMode: OcrMode
+    ocrLanguage: string
   }
   outputTarget: string
 }

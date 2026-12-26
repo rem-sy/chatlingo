@@ -2,9 +2,10 @@ pub mod config;
 pub mod detect;
 pub mod engines;
 pub mod markers;
+mod ocr;
 pub mod store;
 
-use config::AppConfig;
+use config::{AppConfig, OcrMode};
 use engines::openai::OpenAiCompatEngine;
 use engines::{ChunkStream, Direction, TranslationEngine, TranslateParams};
 use base64::Engine as _;
@@ -1253,7 +1254,7 @@ async fn paste_text(app: AppHandle, text: String) -> Result<(), String> {
 // ---------- 截图翻译 ----------
 
 /// 统一翻译面板点「截图」：截取主屏 → 选区 → 识别文字回填输入框
-fn start_screenshot(app: &AppHandle) {
+fn start_screenshot(app: &AppHandle, ocr_mode: OcrMode) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         // 截图选区窗口懒建；首建时等 webview 加载完再发图
@@ -1291,6 +1292,7 @@ fn start_screenshot(app: &AppHandle) {
                     "image": format!("data:image/png;base64,{b64}"),
                     "width": w,
                     "height": h,
+                    "ocrMode": ocr_mode,
                 }));
                 // 窗口铺满主屏
                 let _ = win.set_size(tauri::PhysicalSize::new(w, h));
@@ -1329,48 +1331,50 @@ fn show_screenshot_error(app: &AppHandle, error: &str) {
 
 /// 统一翻译面板点「截图」：选区文字识别后回填输入框
 #[tauri::command]
-fn request_screenshot(app: AppHandle) {
-    start_screenshot(&app);
+fn request_screenshot(app: AppHandle) -> Result<(), String> {
+    let mode = state(&app).config.lock().unwrap().clipboard.ocr_mode;
+    if mode == OcrMode::Local {
+        ocr::ensure_local_available()?;
+    }
+    start_screenshot(&app, mode);
+    Ok(())
 }
 
-/// 选区完成：视觉模型提取文字 → 回填统一翻译面板输入框
 #[tauri::command]
-async fn submit_screenshot(app: AppHandle, image: String) -> Result<(), String> {
-    // 隐藏选区窗口
+async fn list_ocr_languages() -> Result<ocr::LocalLanguages, String> {
+    tauri::async_runtime::spawn_blocking(ocr::local_languages)
+        .await
+        .map_err(|e| format!("读取 OCR 语言失败：{e}"))?
+}
+
+/// 选区完成后回填可编辑的原文。
+#[tauri::command]
+async fn submit_screenshot(
+    app: AppHandle,
+    image: String,
+    ocr_mode: OcrMode,
+    cloud_confirmed: Option<bool>,
+) -> Result<(), String> {
     cancel_screenshot(app.clone());
     let cfg = state(&app).config.lock().unwrap().clone();
-    if cfg.engine.api_key.is_empty() {
-        let error = "截图识别需要先在设置中配置大模型 API Key";
-        show_screenshot_error(&app, error);
-        return Err(error.into());
-    }
-    // dataURL → PNG bytes（前端 canvas 裁剪后重新编码）
-    let b64 = image.trim_start_matches("data:image/png;base64,").to_string();
-    let png = base64::engine::general_purpose::STANDARD.decode(&b64).map_err(|e| {
-        let error = format!("图片解码失败：{e}");
-        show_screenshot_error(&app, &error);
-        error
-    })?;
-
-    eprintln!("[chatlingo] snip: extracting text via vision model ({}KB)", png.len() / 1024);
-
     let bar = app.get_webview_window(QUICKBAR);
     if let Some(b) = &bar {
-        let _ = b.emit("quickbar-chunk-status", serde_json::json!({ "text": "截图识别中…" }));
+        let status = match ocr_mode {
+            OcrMode::Local => "正在使用 Windows 本机识别…",
+            OcrMode::Cloud => "正在使用已选的云端视觉模型识别…",
+        };
+        let _ = b.emit("quickbar-chunk-status", serde_json::json!({ "text": status }));
         let _ = b.show();
         let _ = b.set_focus();
     }
-    let extracted = engines::vision::extract_text(&cfg, &png).await;
-    match extracted {
+    match ocr::recognize_screenshot(&cfg, ocr_mode, cloud_confirmed == Some(true), image).await {
         Ok(text) => {
-            eprintln!("[chatlingo] snip->quickbar: extracted {} chars", text.chars().count());
             if let Some(b) = &bar {
                 let _ = b.emit("quickbar-ocr", serde_json::json!({ "text": text }));
             }
             Ok(())
         }
         Err(e) => {
-            eprintln!("[chatlingo] snip extract failed: {e}");
             show_screenshot_error(&app, &format!("截图识别失败：{e}"));
             Err(e)
         }
@@ -1747,6 +1751,7 @@ pub fn run() {
             paste_text,
             cancel_screenshot,
             request_screenshot,
+            list_ocr_languages,
             list_models,
             list_providers,
             submit_screenshot,

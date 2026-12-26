@@ -174,16 +174,49 @@
           <section>
             <header class="card-heading"><h2>截图识别</h2></header>
             <div class="form-row">
+              <label for="ocr-mode">识别方式</label>
+              <div class="field">
+                <select id="ocr-mode" v-model="cfg.clipboard.ocrMode">
+                  <option value="local">Windows 本机识别（离线）</option>
+                  <option value="cloud">云端视觉模型</option>
+                </select>
+                <span class="hint">{{ cfg.clipboard.ocrMode === 'local'
+                  ? '截图在本机识别。识别后的文字可以校对，再手动发起翻译。'
+                  : '每次框选后需确认，选区图片将发送到已配置的大模型服务。' }}</span>
+              </div>
+            </div>
+            <div v-if="cfg.clipboard.ocrMode === 'local'" class="form-row">
+              <label for="ocr-language">识别语言</label>
+              <div class="field">
+                <div class="field-controls">
+                  <select id="ocr-language" v-model="cfg.clipboard.ocrLanguage" :disabled="ocrLoading || !ocrLanguages">
+                    <option value="">{{ profileLanguageLabel }}</option>
+                    <option v-if="missingOcrLanguage" :value="cfg.clipboard.ocrLanguage" disabled>
+                      {{ cfg.clipboard.ocrLanguage }}（当前不可用）
+                    </option>
+                    <option v-for="language in ocrLanguages?.installed" :key="language.tag" :value="language.tag">
+                      {{ language.name }}（{{ language.tag }}）
+                    </option>
+                  </select>
+                  <button :disabled="ocrLoading" @click="refreshOcrLanguages">{{ ocrLoading ? '读取中…' : '刷新语言' }}</button>
+                </div>
+                <span v-if="ocrError" class="hint" role="alert">{{ ocrError }}</span>
+                <span v-else-if="ocrLanguages && (!ocrLanguages.installed.length || missingOcrLanguage || (!cfg.clipboard.ocrLanguage && !ocrLanguages.profileLanguage))" class="hint" role="status">
+                  请选择已安装的语言，或在 Windows「语言和区域」中安装对应语言的光学字符识别功能后刷新。
+                </span>
+              </div>
+            </div>
+            <div v-if="cfg.clipboard.ocrMode === 'cloud'" class="form-row">
               <label for="vision-model">视觉模型</label>
               <div class="field">
                 <div class="field-controls">
                   <input id="vision-model" v-model="cfg.clipboard.visionModel" type="text" list="model-list" placeholder="留空时使用翻译模型" spellcheck="false" />
                   <button :disabled="loadingModels" @click="fetchModels">{{ loadingModels ? '获取中…' : '获取模型' }}</button>
                 </div>
-                <span class="hint">模型须支持图片输入。</span>
+                <span class="hint">需要支持图片输入的 OpenAI Chat 兼容接口。</span>
               </div>
             </div>
-            <div v-if="modelMsg" class="feedback" :class="models.length ? 'success' : 'error'" role="status">{{ modelMsg }}</div>
+            <div v-if="cfg.clipboard.ocrMode === 'cloud' && modelMsg" class="feedback" :class="models.length ? 'success' : 'error'" role="status">{{ modelMsg }}</div>
           </section>
         </div>
 
@@ -260,7 +293,7 @@
 import { ref, computed, watch, onMounted, markRaw } from 'vue'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { invoke, type AppConfig, type ApiFormat, type ProviderPreset, LANG_CATALOG, langDef, SUPPORTED_LANGS } from '../shared/api'
+import { invoke, type AppConfig, type ApiFormat, type OcrLanguages, type ProviderPreset, LANG_CATALOG, langDef, SUPPORTED_LANGS } from '../shared/api'
 import { check as updaterCheck, type Update } from '@tauri-apps/plugin-updater'
 import { relaunch } from '@tauri-apps/plugin-process'
 import { getVersion } from '@tauri-apps/api/app'
@@ -280,6 +313,37 @@ const scrollArea = ref<HTMLElement>()
 watch(page, () => scrollArea.value?.scrollTo(0, 0))
 
 const cfg = ref<AppConfig>(defaultCfg())
+const ocrLanguages = ref<OcrLanguages>()
+const ocrLoading = ref(false)
+const ocrError = ref('')
+const missingOcrLanguage = computed(() => Boolean(
+  cfg.value.clipboard.ocrLanguage && ocrLanguages.value &&
+  !ocrLanguages.value.installed.some(({ tag }) => tag === cfg.value.clipboard.ocrLanguage),
+))
+const profileLanguageLabel = computed(() => {
+  const tag = ocrLanguages.value?.profileLanguage
+  if (!tag) return 'Windows 首选语言'
+  const name = ocrLanguages.value?.installed.find((language) => language.tag === tag)?.name ?? tag
+  return `Windows 首选语言（${name}）`
+})
+watch([page, () => cfg.value.clipboard.ocrMode], ([section, mode]) => {
+  if (section === 'capture' && mode === 'local') void refreshOcrLanguages()
+})
+
+async function refreshOcrLanguages() {
+  if (ocrLoading.value) return
+  ocrLoading.value = true
+  ocrError.value = ''
+  try {
+    ocrLanguages.value = await invoke<OcrLanguages>('list_ocr_languages')
+  } catch (error) {
+    ocrLanguages.value = undefined
+    ocrError.value = String(error)
+  } finally {
+    ocrLoading.value = false
+  }
+}
+
 const selectedLangs = ref<string[]>(['en', 'ja'])
 const saved = ref(false)
 const saving = ref(false)
@@ -374,7 +438,7 @@ function defaultCfg(): AppConfig {
     deepl: { enabled: true, apiKey: '' },
     aliyun: { enabled: true, accessKeyId: '', accessKeySecret: '' },
     quickbar: { hotkey: 'alt+t', targetLangs: ['en', 'ja'], defaultTarget: 'en', autoCopy: true, autoPaste: true },
-    clipboard: { monitor: true, minLength: 20, visionModel: '' },
+    clipboard: { monitor: true, minLength: 20, visionModel: '', ocrMode: 'local', ocrLanguage: '' },
     glossary: { enabled: true, maxTerms: 30 },
     outputTarget: 'zh-CN',
   }
