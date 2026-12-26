@@ -48,8 +48,9 @@ impl Restorer {
     }
 
     pub fn finish(mut self) -> String {
-        self.drain(true);
-        std::mem::take(&mut self.pending)
+        // drain(true) returns the final text and empties pending. Returning pending
+        // would silently drop an ordinary number or incomplete marker at EOF.
+        self.drain(true)
     }
 
     fn drain(&mut self, is_final: bool) -> String {
@@ -163,6 +164,20 @@ fn hold_point(buf: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_numeric_tail_is_available_to_the_stream_renderer() {
+        let mut restorer = Restorer::new(vec!["RAG".into()]);
+        assert_eq!(restorer.feed("Version 2"), "Version ");
+        assert_eq!(restorer.finish(), "2");
+    }
+
+    #[test]
+    fn incomplete_marker_at_eof_is_not_lost() {
+        let mut restorer = Restorer::new(vec!["RAG".into()]);
+        assert_eq!(restorer.feed("literal \u{27E6}1"), "literal ");
+        assert_eq!(restorer.finish(), "\u{27E6}1");
+    }
 
     #[test]
     fn mask_replaces_pairs() {

@@ -52,7 +52,10 @@ void (async () => {
     const [m, d] = await Promise.all([import('marked'), import('dompurify')])
     md.value = {
       parse: (s) => m.marked.parse(s, { async: false }) as string,
-      sanitize: (h) => d.default.sanitize(h),
+      sanitize: (h) => d.default.sanitize(h, {
+        FORBID_TAGS: ['img', 'picture', 'source', 'audio', 'video', 'iframe', 'object', 'embed', 'svg', 'math', 'style', 'link', 'form'],
+        FORBID_ATTR: ['style', 'src', 'srcset', 'poster', 'background', 'ping'],
+      }),
     }
   } catch { /* 解析器加载失败时继续显示纯文本。 */ }
 })()

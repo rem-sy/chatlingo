@@ -285,6 +285,7 @@ fn ensure_snip_window(app: &AppHandle) -> bool {
 static USER_QUICKBAR_POS: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 
 fn show_quickbar(app: &AppHandle) {
+    invalidate_quickbar_request();
     let Some(win) = app.get_webview_window(QUICKBAR) else { return };
     let user_pos = *USER_QUICKBAR_POS.lock().unwrap();
     let mut pos = match user_pos {
@@ -486,11 +487,19 @@ async fn run_single_stream(
             Err(e) => return Err(e),
         }
     }
-    full.push_str(&restorer.finish());
+    let tail = restorer.finish();
+    if !tail.is_empty() {
+        full.push_str(&tail);
+        if let Some(id) = request_id {
+            let _ = win.emit("quickbar-chunk", serde_json::json!({ "id": id, "text": tail }));
+        } else {
+            let _ = win.emit("panel-chunk", serde_json::json!({ "text": tail }));
+        }
+    }
     if full.trim().is_empty() {
         return Err("引擎返回了空结果".into());
     }
-    check_and_warn_glossary(app, &win, window, kind, &glossary, &full);
+    check_and_warn_glossary(app, &win, window, kind, &glossary, &full, request_id);
     Ok(full)
 }
 
@@ -503,6 +512,7 @@ fn check_and_warn_glossary(
     kind: EngineKind,
     glossary: &[(String, String)],
     translated: &str,
+    request_id: Option<u64>,
 ) {
     let _ = app;
     if glossary.is_empty() || kind == EngineKind::Llm {
@@ -523,7 +533,7 @@ fn check_and_warn_glossary(
     let msg = format!("术语未生效：{}", missing.join("；"));
     eprintln!("[chatlingo] glossary warn ({}): {}", kind.id(), msg);
     let payload = if window == QUICKBAR {
-        serde_json::json!({ "engine": kind.id(), "text": msg })
+        serde_json::json!({ "id": request_id, "engine": kind.id(), "text": msg })
     } else {
         serde_json::json!({ "engine": kind.id(), "text": msg })
     };
@@ -589,23 +599,27 @@ async fn run_translation(
     let glossary_sig = default_hash(&glossary_sig);
 
     // ---- 译文缓存（key 纳入 apiFormat：换格式不得命中旧缓存，陷阱 15 同款） ----
-    let (masked, marks, cache_key) = prepare_translation_request(
+    let (masked, marks, base_cache_key) = prepare_translation_request(
         &text,
         &target,
         direction,
         glossary_sig,
         cfg.engine.api_format.as_str(),
     );
+    // The current cache stores just one string, not an engine comparison.
+    // Only reuse single-engine results, and isolate them by engine/model/endpoint.
+    let cacheable = engines_on.len() == 1;
+    let cache_key = default_hash(&format!("{base_cache_key}|{}|{}|{}", engines_on[0].id(), cfg.engine.base_url, cfg.engine.model));
     if !marks.is_empty() {
         eprintln!("[chatlingo] markers: {} protected segment(s)", marks.len());
     }
-    if let Some(cached) = state(app).cache.lock().unwrap().get(cache_key).cloned() {
+    if let Some(cached) = if cacheable { state(app).cache.lock().unwrap().get(cache_key).cloned() } else { None } {
         eprintln!("[chatlingo] cache hit ({} chars)", cached.chars().count());
         replay_translation(app, window, request_id, &text, &target, &cached);
         return Ok(cached);
     }
     // ---- 请求合并：同内容翻译进行中 → 等它完成后走缓存 ----
-    let already_in_flight = {
+    let already_in_flight = cacheable && {
         let st = state(app);
         let mut infl = st.in_flight.lock().unwrap();
         if infl.contains(&cache_key) {
@@ -742,7 +756,17 @@ async fn run_translation(
                         Err(e) => return (kind, Err(e)),
                     }
                 }
-                full.push_str(&restorer.finish());
+                let tail = restorer.finish();
+                if !tail.is_empty() {
+                    full.push_str(&tail);
+                    if let Some(w) = &win2 {
+                        if let Some(id) = request_id {
+                            let _ = w.emit("quickbar-chunk", serde_json::json!({ "id": id, "engine": kind.id(), "text": tail }));
+                        } else {
+                            let _ = w.emit("panel-chunk", serde_json::json!({ "engine": kind.id(), "text": tail }));
+                        }
+                    }
+                }
                 (kind, if full.trim().is_empty() { Err("空结果".into()) } else { Ok(full) })
             }));
         }
@@ -755,7 +779,7 @@ async fn run_translation(
                 Ok(translated) => {
                     any_ok = true;
                     if let Some(w) = &win {
-                        check_and_warn_glossary(app, w, window, kind, &glossary_terms, &translated);
+                        check_and_warn_glossary(app, w, window, kind, &glossary_terms, &translated, request_id);
                     }
                     if primary.is_none() {
                         primary = Some(translated.clone());
@@ -768,7 +792,12 @@ async fn run_translation(
                         kind.id(),
                     );
                 }
-                Err(e) => errs.push(format!("{}: {e}", kind.label())),
+                Err(e) => {
+                    if let (Some(w), Some(id)) = (&win, request_id) {
+                        let _ = w.emit("quickbar-engine-error", serde_json::json!({ "id": id, "engine": kind.id(), "error": e }));
+                    }
+                    errs.push(format!("{}: {e}", kind.label()));
+                }
             }
         }
         if window == PANEL {
@@ -788,14 +817,24 @@ async fn run_translation(
         }
     };
 
-    if result.is_ok() {
-        state(app).cache.lock().unwrap().put(cache_key, result.as_ref().unwrap().clone());
+    if cacheable {
+        if let Ok(translated) = &result {
+            state(app).cache.lock().unwrap().put(cache_key, translated.clone());
+        }
+        state(app).in_flight.lock().unwrap().remove(&cache_key);
     }
-    state(app).in_flight.lock().unwrap().remove(&cache_key);
     result
 }
 
 static ACTIVE_REQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn invalidate_quickbar_request() {
+    ACTIVE_REQ.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn is_active_quickbar_request(id: u64) -> bool {
+    id != 0 && ACTIVE_REQ.load(std::sync::atomic::Ordering::SeqCst) == id
+}
 
 /// DeepL 源语言码：脚本检测（glossary 创建与翻译均需显式 source_lang）
 fn detect_deepl_source(text: &str) -> &'static str {
@@ -1000,7 +1039,13 @@ fn debug_log(msg: String) {
 
 #[tauri::command]
 fn hide_quickbar(app: AppHandle) {
+    invalidate_quickbar_request();
     hide_quickbar_win(&app);
+}
+
+#[tauri::command]
+fn cancel_quickbar(id: u64) {
+    let _ = ACTIVE_REQ.compare_exchange(id, 0, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
 }
 
 #[tauri::command]
@@ -1336,8 +1381,13 @@ async fn submit_screenshot(app: AppHandle, image: String) -> Result<(), String> 
 #[tauri::command]
 async fn submit_input(app: AppHandle, text: String, target: String, id: u64) -> Result<(), ()> {
     ACTIVE_REQ.store(id, std::sync::atomic::Ordering::SeqCst);
+    let cfg_at_submit = state(&app).config.lock().unwrap().clone();
+    let eligible_engines = enabled_engines(&cfg_at_submit).iter().filter(|kind| supports_target(**kind, &target)).count();
+    // Comparisons stay open so the user chooses the result; Chinese is a reading target.
+    let allow_auto_paste = eligible_engines == 1 && target != "zh-CN";
+    let allow_auto_copy = eligible_engines == 1;
     let result = run_translation(&app, QUICKBAR, text, target, Direction::Input, Some(id)).await;
-    if ACTIVE_REQ.load(std::sync::atomic::Ordering::SeqCst) != id {
+    if !is_active_quickbar_request(id) {
         return Ok(());
     }
     let win = app.get_webview_window(QUICKBAR);
@@ -1345,14 +1395,18 @@ async fn submit_input(app: AppHandle, text: String, target: String, id: u64) -> 
     match result {
         Ok(translated) => {
             let mut pasted = false;
-            if cfg.quickbar.auto_paste {
+            if cfg.quickbar.auto_paste && allow_auto_paste {
                 if write_clipboard(&app, &translated).is_ok() {
                     hide_quickbar_win(&app);
                     tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+                    // Reopening or cancelling the quickbar must not paste a stale result.
+                    if !is_active_quickbar_request(id) {
+                        return Ok(());
+                    }
                     simulate_paste();
                     pasted = true;
                 }
-            } else if cfg.quickbar.auto_copy {
+            } else if cfg.quickbar.auto_copy && allow_auto_copy {
                 let _ = write_clipboard(&app, &translated);
             }
             if let Some(win) = win {
@@ -1513,6 +1567,7 @@ fn resume_hotkeys(app: AppHandle) {
 fn on_shortcut(app: &AppHandle, shortcut: &Shortcut) {
     eprintln!("[chatlingo] shortcut fired: {shortcut:?}");
     if app.get_webview_window(QUICKBAR).map(|w| w.is_visible().unwrap_or(false)) == Some(true) {
+        invalidate_quickbar_request();
         hide_quickbar_win(app);
     } else {
         show_quickbar(app);
@@ -1644,6 +1699,12 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == QUICKBAR {
+                    invalidate_quickbar_request();
+                    api.prevent_close();
+                    let _ = window.hide();
+                    return;
+                }
                 // 设置/历史窗口点关闭只隐藏，不销毁，便于托盘再次唤起
                 if window.label() == SETTINGS || window.label() == "history" || window.label() == "glossary" {
                     api.prevent_close();
@@ -1656,6 +1717,7 @@ pub fn run() {
             save_config,
             test_engine,
             hide_quickbar,
+            cancel_quickbar,
             save_quickbar_pos,
             debug_log,
             hide_panel,

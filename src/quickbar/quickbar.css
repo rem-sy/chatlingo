@@ -50,6 +50,10 @@ button.close { width: 30px; padding: 0; font-size: 18px; line-height: 1; }
 .splitter:is(:hover, :focus-visible) span { background: var(--accent); }
 .output-zone { display: flex; flex: 1; flex-direction: column; gap: 6px; min-height: 0; overflow: auto; }
 .output-zone > * { flex: 0 0 auto; }
+.compare-hint { margin: 0; padding: 5px 8px; border-radius: 7px; font-size: 11px; color: var(--text-dim); background: var(--accent-soft); }
+.quickbar-hint { padding: 10px; border: 1px dashed var(--border-soft); border-radius: 9px; color: var(--text-dim); font-size: 12px; background: var(--bg-soft); }
+.input-zone textarea[readonly] { color: var(--text-dim); }
+button.cancel { min-height: 31px; color: var(--err); border-color: var(--border); background: var(--surface); }
 .result { padding: 5px 9px 8px; border: 1px solid var(--border-soft); border-radius: 9px; background: var(--surface); }
 .result-head, .result-actions { display: flex; align-items: center; gap: 4px; }
 .result-head { min-height: 26px; justify-content: space-between; }
