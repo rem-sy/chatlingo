@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 // The disposable GitHub runner can also test official artifacts.
 const expectedIdentifier = process.env.GITHUB_ACTIONS === 'true' ? 'com.remsy.chatlingo' : 'com.remsy.chatlingo.ocrreview'
 const binary = process.argv[2]
+const startupOnly = process.argv.includes('--startup-only')
 assert.ok(binary, 'Pass the review chatlingo.exe path')
 
 let providerRequests = 0
@@ -30,16 +31,25 @@ async function listen(server) {
 }
 
 async function findQuickbar(port, app) {
-  for (let attempt = 0; attempt < 40; attempt++) {
+  const startupDeadline = Date.now() + (process.env.GITHUB_ACTIONS === 'true' ? 60000 : 15000)
+  let targetUrls = []
+  let endpointResponded = false
+  while (Date.now() < startupDeadline) {
     if (app.exitCode !== null) throw Error('Review process exited with code ' + app.exitCode)
     const targets = await fetch('http://127.0.0.1:' + port + '/json/list', { signal: AbortSignal.timeout(500) })
       .then(result => result.json())
+      .then(result => {
+        endpointResponded = true
+        return Array.isArray(result) ? result : []
+      })
       .catch(() => [])
     const view = targets.find(target => target.url?.endsWith('/quickbar.html'))
     if (view) return view.webSocketDebuggerUrl
+    if (targets.length) targetUrls = targets.map(({ url }) => url)
     await delay(250)
   }
-  throw Error('Review Quickbar was unavailable')
+  const detail = endpointResponded ? JSON.stringify(targetUrls) : 'debug endpoint unresponsive'
+  throw Error('Review Quickbar was unavailable: ' + detail)
 }
 
 function createEvaluator(socket) {
@@ -92,7 +102,7 @@ async function smoke() {
     quickbar: { hotkey: 'alt+shift+f9', autoCopy: false, autoPaste: false },
   }))
   const app = spawn(exe, [], {
-    cwd: profile, windowsHide: true, stdio: 'ignore',
+    cwd: profile, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'],
     env: {
       ...process.env,
       HTTP_PROXY: 'http://127.0.0.1:1', HTTPS_PROXY: 'http://127.0.0.1:1', NO_PROXY: '127.0.0.1,localhost',
@@ -100,6 +110,9 @@ async function smoke() {
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=' + debugPort,
     },
   })
+  let startupLog = ''
+  app.stderr.setEncoding('utf8')
+  app.stderr.on('data', chunk => { startupLog = (startupLog + chunk).slice(-4000) })
   let socket
   try {
     socket = new WebSocket(await findQuickbar(debugPort, app))
@@ -113,6 +126,11 @@ async function smoke() {
       await delay(100)
     }
     assert.equal(await invoke('plugin:app|identifier'), expectedIdentifier)
+    if (startupOnly) {
+      assert.equal(await evaluate("Boolean(document.querySelector('textarea'))"), true)
+      console.log('Native Quickbar startup passed for ' + binary)
+      return
+    }
 
     const png = await evaluate("(" + (() => {
       const canvas = document.createElement('canvas')
@@ -153,6 +171,9 @@ async function smoke() {
     assert.equal(await evaluate("document.querySelector('textarea').value"), 'Synthetic OCR response')
     assert.equal(providerRequests, 2, 'Each confirmed submission should send one request')
     console.log('Native OCR gate, consent, image validation and loopback retry passed for ' + resolve(binary))
+  } catch (error) {
+    if (startupLog) console.error(startupLog)
+    throw error
   } finally {
     socket?.close()
     if (app.exitCode === null) app.kill()

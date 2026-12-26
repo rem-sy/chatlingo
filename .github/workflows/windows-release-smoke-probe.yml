@@ -1,0 +1,46 @@
+name: Windows release smoke probe
+on:
+  push:
+    branches: [codex/windows-release-smoke-ci]
+permissions:
+  contents: read
+jobs:
+  startup:
+    runs-on: windows-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Probe the verified public payload in a disposable profile
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'chatlingo-native-probe'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          $toolTarget = Join-Path $dir 'verifier-target'
+          cargo build --locked --manifest-path scripts/updater-verifier/Cargo.toml --target-dir $toolTarget
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot build signature verifier.' }
+          $setup = Join-Path $dir 'ChatLingo_1.3.2_x64-setup.exe'
+          $url = 'https://github.com/rem-sy/chatlingo/releases/download/v1.3.2/ChatLingo_1.3.2_x64-setup.exe'
+          Invoke-WebRequest $url -OutFile $setup
+          Invoke-WebRequest "$url.sig" -OutFile "$setup.sig"
+          $key = Join-Path $dir 'updater.pub'
+          $sig = Join-Path $dir 'updater.sig'
+          $config = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          [IO.File]::WriteAllBytes($key, [Convert]::FromBase64String($config.plugins.updater.pubkey))
+          [IO.File]::WriteAllBytes($sig, [Convert]::FromBase64String((Get-Content "$setup.sig" -Raw).Trim()))
+          & (Join-Path $toolTarget 'debug/chatlingo-updater-verifier.exe') $key $sig $setup
+          if ($LASTEXITCODE -ne 0) { throw 'Signature verification failed.' }
+          $runtime = Join-Path ${env:ProgramFiles(x86)} 'Microsoft/EdgeWebView/Application'
+          if (Test-Path $runtime) { Get-ChildItem -Path $runtime -Directory | Select-Object -ExpandProperty Name }
+          $sevenZip = Join-Path $env:ProgramFiles '7-Zip/7z.exe'
+          $payload = Join-Path $dir 'payload'
+          & $sevenZip e -y "-o$payload" $setup '-ir!chatlingo.exe'
+          if ($LASTEXITCODE -ne 0) { throw 'NSIS extraction failed.' }
+          node scripts/ocr-native-smoke.mjs (Join-Path $payload 'chatlingo.exe') --startup-only
+          exit $LASTEXITCODE
